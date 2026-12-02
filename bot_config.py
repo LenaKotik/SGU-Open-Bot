@@ -1,7 +1,7 @@
 from os import getenv
-from dotenv import load_dotenv
+#from dotenv import load_dotenv
 
-load_dotenv()
+#load_dotenv()
 
 TOKEN = getenv("TOKEN") # тг токен бота
 admin_id = getenv("ADMIN_ID") # тг id аккаунта админа, ему бот позволяет вносить изменения и смотреть логи
