@@ -1,21 +1,23 @@
 import requests
 import re
-#from datetime import datetime
+from dataclasses import dataclass, field
 
 WEEKTYPE_ALL, WEEKTYPE_UPPER, WEEKTYPE_LOWER, WEEKTYPE_CURRENT = (0,1,2,3)
 WEEKDAY = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресение"]
 
+@dataclass
 class Lesson:
-    number : int = 0
-    time_start : str = "00:00" #TODO: сделать из этого реальное время
-    time_end : str = "00:00"
-    weektype : int = WEEKTYPE_ALL # тип недели, один из двух
-    subgroup_id : int = 0 # Подгруппа для которой пара, или '0' если пара для всех
-    subject_name : str = "" # полное название предмета (вместе с потоком)
-    location : str = "" # где будет пара #TODO: Разделить название корпуса и номер аудитории, по приколу хз
-    lesson_type : str = ""
-    lector : str = "" # преподаватель (должность, фамилия, инициалы)
-    groups : list[str] = [] # группа(ы)
+    number: int = 0
+    time_start: str = "00:00"
+    time_end: str = "00:00"
+    weektype: int = WEEKTYPE_ALL
+    subgroup_id: int = 0
+    subject_name: str = ""
+    location: str = ""
+    lesson_type: str = ""
+    lector: str = ""
+    groups: list[str] = field(default_factory=list)
+
     def __str__(self):
         return f"{self.number} пара ---------- {self.subject_name}({','.join(self.groups)})\n{self.time_start}-{self.time_end}  ---------- {self.lesson_type} - {self.lector}\n{self.location}"
 
