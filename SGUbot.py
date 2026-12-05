@@ -1,14 +1,20 @@
-import telegram as tg
-import telegram.ext as ext
-#import SGUraspisanie as sgu # старый модуль (расписание с сайта)
-import MAXraspisanie as sgu # новый модуль, расписание через макс
-import re
+import encodings.utf_8 as encoding
 import json
 import logging
+import re
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta, timezone
+from html import escape, unescape
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from uuid import uuid4
-from datetime import date, time, datetime, timedelta, timezone
-from bot_config import TOKEN, admin_id
-import encodings.utf_8 as encoding
+
+import requests
+import telegram as tg
+import telegram.ext as ext
+
+import MAXraspisanie as sgu
+from bot_config import TOKEN, admin_id, max_token
 
 
 msc = timezone(timedelta(hours=3), "MOSCOW")
@@ -26,56 +32,71 @@ user_cache = []
 subgroup_prompts = ["Вся группа", "(1) Первая", "(2) Вторая", "(3) Третья"]
 time_prompts = ["Сегодня", "Завтра", "Вся неделя", "Вся след. неделя"]
 
-_group_id_cache = {}
-_group_id_cache_expiration = 0
+_directory_cache: dict[str, tuple[dict[str, int], datetime]] = {}
+SOURCE_ERRORS = (requests.RequestException, ValueError)
+
+
+def _get_directory(name, load):
+    now = datetime.now(msc)
+    cached = _directory_cache.get(name)
+    if cached is not None and cached[1] > now:
+        return cached[0]
+    entries = load()
+    expires = datetime.combine(now.date() + timedelta(days=7), time(), msc)
+    _directory_cache[name] = (entries, expires)
+    return entries
+
+
 def get_group_ids():
-    global _group_id_cache, _group_id_cache_expiration
-    if (not _group_id_cache) or (_group_id_cache_expiration < datetime.now(msc)):
-        _group_id_cache = map_keys((lambda s: s.upper()), sgu.getGroupIds())
-        td = date.today()
-        _group_id_cache_expiration = datetime.combine(td+timedelta(days=(7)), time(), msc) # once a week
-    return _group_id_cache
+    return _get_directory("groups", sgu.getGroupIds)
 
-_lector_id_cache = {}
-_lector_id_cache_expiration = 0
+
 def get_lector_ids():
-    global _lector_id_cache, _lector_id_cache_expiration
-    if (not _lector_id_cache) or (_lector_id_cache_expiration < datetime.now(msc)):
-        _lector_id_cache = sgu.getLectors()
-        td = date.today()
-        _lector_id_cache_expiration = datetime.combine(td+timedelta(days=(7)), time(), msc) # once a week
-    return _lector_id_cache
+    return _get_directory("teachers", sgu.getLectors)
 
-_favourites_cache = None
-_favourites_cache_expiration = 0
 
-def map_keys(func, in_ : dict) -> dict:
-    out_ = {}
-    for k in in_.keys():
-        out_[func(k)] = in_[k]
-    return out_
+FAVOURITES_PATH = Path("data/favourites.json")
+_favourites_cache: dict[int, list[str]] | None = None
 
-def get_favourites() -> dict[int, str]:
-    global _favourites_cache, _favourites_cache_expiration
-    if (not _favourites_cache): # Do not check for expiration, this is done in the save_favourites
-        decoder = json.decoder.JSONDecoder()
-        #_favourites_cache_expiration = datetime.now(msc) + timedelta(minutes=5) # once per 5 mins
+
+def get_favourites() -> dict[int, list[str]] | None:
+    global _favourites_cache
+    if _favourites_cache is None:
         try:
-            with open("data/favourites.json", 'r', encoding="utf-8") as file: _favourites_cache = map_keys(int, decoder.decode(file.read()))
-        except (FileNotFoundError, json.decoder.JSONDecodeError):
-            _favourites_cache = None
-    return _favourites_cache;
+            contents = json.loads(FAVOURITES_PATH.read_text(encoding="utf-8"))
+            if not isinstance(contents, dict) or any(
+                not isinstance(groups, list) or not all(isinstance(group, str) for group in groups)
+                for groups in contents.values()
+            ):
+                raise ValueError("Неверный формат избранного")
+            _favourites_cache = {int(user_id): groups for user_id, groups in contents.items()}
+        except FileNotFoundError:
+            _favourites_cache = {}
+        except (OSError, ValueError):
+            logging.warning("Не удалось прочитать файл избранного")
+    return _favourites_cache
 
-def save_favourites() -> bool: # flush data to file every
-    global _favourites_cache#, _favourites_cache_expiration
-    #if (_favourites_cache_expiration < datetime.now(msc)):
-    encoder = json.encoder.JSONEncoder()
+
+def save_favourites(favourites: dict[int, list[str]]) -> bool:
+    global _favourites_cache
+    temporary_path = None
     try:
-        with open("data/favourites.json", 'w', encoding="utf-8") as file:
-            file.write(encoder.encode(_favourites_cache))
-        return True
-    except (FileNotFoundError, json.decoder.JSONDecodeError):
+        FAVOURITES_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=FAVOURITES_PATH.parent, delete=False) as file:
+            temporary_path = Path(file.name)
+            json.dump(favourites, file, ensure_ascii=False)
+        temporary_path.replace(FAVOURITES_PATH)
+    except OSError:
+        logging.warning("Не удалось сохранить файл избранного")
+        if temporary_path is not None:
+            try:
+                temporary_path.unlink(missing_ok=True)
+            except OSError:
+                logging.warning("Не удалось удалить временный файл избранного")
         return False
+    _favourites_cache = favourites
+    return True
+
 
 def get_funny_number(s : int) -> str:
     return str(s)+'0️⃣'[1:] # Не спрашивай
@@ -91,8 +112,24 @@ def get_greeting() -> str:
     else:
         return "😴 Доброй ночи!"
 
-def display_lesson(lesson : sgu.Lesson, show_groups : bool = False) -> str: # Для кого писал реализацию? Зачем? Всё равно все пере{drach.pro}ивать под смайлки и парсеры...
-    return f"{get_funny_number(lesson.number)} пара ---------- <b>{lesson.subject_name}{('('+'+'.join(lesson.groups)+')') if show_groups else ''}</b>\n<u>{lesson.time_start}-{lesson.time_end}</u>  ---------- {lesson.lesson_type} - {lesson.lector}\n<i>{lesson.location}</i> ---------- [{subgroup_prompts[lesson.subgroup_id]}]"
+def _lesson_text(value: str | None) -> str:
+    return escape(" ".join((value or "").split()), quote=False)
+
+
+def display_lesson(lesson: sgu.Lesson, show_groups: bool = False) -> str:
+    subject = _lesson_text(lesson.subject_name)
+    if show_groups and lesson.groups:
+        subject += "(" + "+".join(_lesson_text(group) for group in lesson.groups) + ")"
+    subgroup = lesson.subgroup_id
+    label = subgroup_prompts[subgroup] if 0 <= subgroup < len(subgroup_prompts) else f"Подгруппа {subgroup}"
+    return (
+        f"{get_funny_number(lesson.number)} пара ---------- <b>{subject}</b>\n"
+        f"<u>{_lesson_text(lesson.time_start)}-{_lesson_text(lesson.time_end)}</u>  ---------- "
+        f"{_lesson_text(lesson.lesson_type)} - {_lesson_text(lesson.lector)}\n"
+        f"<i>{_lesson_text(lesson.location)}</i> ---------- [{label}]"
+    )
+
+
 logging.basicConfig(level=logging.WARNING)
 NOTIFY = 35
 logging.addLevelName(NOTIFY, "NOTIFY")
@@ -115,69 +152,75 @@ def transition(user : tg.User, state : int):
     global user_states
     user_states[user.id] = state
 
-def cuts(l : int, s : int):
-    li = []
-    for x in range(0, l, s):
-        li.append((x,x+s))
-    li[-1] = (li[-1][0], l)
-    return li
+def cuts(length: int, size: int):
+    for start in range(0, length, size):
+        yield start, min(start + size, length)
 
-def get_timetable(group : str, subgroup : int, time_interval : str, force : bool = False, is_lector : bool = False) -> str:
-    global full_timetable_failure_flag
-    
-    from_, to = 0, 0
-    match time_interval:
-        case "Сегодня":
-            from_ = datetime.now(msc).date()
-            to = from_
-        case "Завтра":
-            from_ = datetime.now(msc).date() + timedelta(days=1)
-            to = from_
-        case "Вся неделя":
-            from_ = datetime.now(msc).date()
-            from_ -= timedelta(days=from_.weekday())
-            to = from_ + timedelta(days=6)
-        case "Вся след. неделя":
-            from_ = datetime.now(msc).date()
-            from_ -= timedelta(days=from_.weekday())
-            from_ += timedelta(days=7)
-            to = from_ + timedelta(days=6)
 
-    timetable = get_full_timetable(group, from_, to, force, is_lector)
-    #print(_full_timetable_cache)
-    #print(10*'-')
-    #print(_full_timetable_cache_lt)
-    
-    def display_lessons(day: str, lessons : list[sgu.Lesson]):
-        if len(lessons) == 0:
-            return ""
-        res = ("\n\n".join(map((lambda les: display_lesson(les, is_lector)),lessons)))
-        if day=="":
-            return res
-        return  f"{('-'*15)}\n💠 <b>{sgu.WEEKDAY[date.fromisoformat(day).weekday()]}</b>    <i>{day}</i>:\n\n" + res
-    result = f"на <i>{time_interval.replace('я','ю') if 'недел' in time_interval else time_interval}</i>:\n\n" # лмао падежи просто имба
+def _timetable_dates(interval: str, today: date) -> tuple[date, date]:
+    if interval == "Сегодня":
+        return today, today
+    if interval == "Завтра":
+        tomorrow = today + timedelta(days=1)
+        return tomorrow, tomorrow
+    monday = today - timedelta(days=today.weekday())
+    if interval == "Вся след. неделя":
+        monday += timedelta(days=7)
+    return monday, monday + timedelta(days=6)
+
+
+def get_timetable(
+    group: str, subgroup: int, time_interval: str, force: bool = False, is_lector: bool = False
+) -> str:
+    start, end = _timetable_dates(time_interval, datetime.now(msc).date())
+    timetable, from_archive = get_full_timetable(group, start, end, force, is_lector)
+    if timetable is None:
+        return "<b>не удалось 😖</b>"
+
+    weekly = start != end
+    interval = time_interval.replace("я", "ю") if weekly else time_interval
+    heading = "Вот расписание"
     if not is_lector:
-        result = f"Вот расписание для группы <b>{group}</b> [{subgroup_prompts[subgroup]}] " + result
-    else:
-        result = "Вот расписание " + result
-    if full_timetable_failure_flag:
-        if not timetable:
-            return "<b>не удалось 😖</b>" 
-        result = "👾 Достаю расписание из архива...\n" + result
-    subgroup_filtr = lambda l: subgroup == 0 or l.subgroup_id == 0 or l.subgroup_id == subgroup
-    if ("неделя" in time_interval):
-        result += '\n\n'.join(filter((lambda s: s!=""), map(
-            lambda w_l: display_lessons(w_l[0], list(filter(subgroup_filtr,w_l[1]))),
-            filter(
-                lambda w_l : (from_ <= date.fromisoformat(w_l[0])) and (to >= date.fromisoformat(w_l[0]))
-            ,timetable.items()
-        ))))
-    else:
-        if not len(timetable[from_.isoformat()]): # пар нет ! 
-            result += "🥳 Ураааа пар нет" # TODO: send funny sticker, message_effect_id ="5046509860389126443"
-        else: # пары есть.....
-            result += display_lessons("", list(filter(subgroup_filtr, timetable[from_.isoformat()])))
-    return result
+        heading += f" для группы <b>{escape(group)}</b> [{subgroup_prompts[subgroup]}]"
+    heading += f" на <i>{interval}</i>:"
+    if from_archive:
+        heading = "👾 Достаю расписание из архива...\n" + heading
+
+    sections = []
+    for day, lessons in sorted(timetable.items()):
+        day_date = date.fromisoformat(day)
+        if not start <= day_date <= end:
+            continue
+        selected = [
+            display_lesson(lesson, is_lector)
+            for lesson in lessons
+            if subgroup == 0 or lesson.subgroup_id in (0, subgroup)
+        ]
+        if not selected:
+            continue
+        if weekly:
+            weekday = sgu.WEEKDAY[day_date.weekday()]
+            sections.append(f"{'-' * 15}\n💠 <b>{weekday}</b>    <i>{day}</i>:")
+        sections.extend(selected)
+    return "\n\n".join([heading, *(sections or ["🥳 Ураааа пар нет"])])
+
+
+def split_timetable_message(text: str) -> tuple[list[str], str | None]:
+    limit = tg.constants.MessageLimit.MAX_TEXT_LENGTH
+    # Paragraphs are produced by get_timetable and contain complete HTML tags.
+    paragraphs = text.split("\n\n")
+    if any(len(part) > limit for part in paragraphs):
+        plain = unescape(re.sub(r"</?[biu]>", "", text))
+        return [plain[start:end] for start, end in cuts(len(plain), limit)], None
+
+    chunks = [paragraphs[0]]
+    for part in paragraphs[1:]:
+        if len(chunks[-1]) + 2 + len(part) <= limit:
+            chunks[-1] += "\n\n" + part
+        else:
+            chunks.append(part)
+    return chunks, tg.constants.ParseMode.HTML
+
 
 @logUserAction(action="/help")
 async def help(update : tg.Update, context : ext.ContextTypes.DEFAULT_TYPE):
@@ -194,12 +237,12 @@ the_evil_list = {
 async def start(update : tg.Update, context):
     if not (update.effective_user in user_cache):
         user_cache.append(update.effective_user)
-    fv = get_favourites()
-    keyboard = [[]]
-    if (fv) and (update.effective_user.id in fv):
-        keyboard = list(map(lambda g: [tg.InlineKeyboardButton(g, callback_data=g)]
-            ,fv[update.effective_user.id]))
-    keyboard.insert(0,[tg.InlineKeyboardButton("Я преподаватель", callback_data="melector")])
+    favourites = get_favourites() or {}
+    keyboard = [[tg.InlineKeyboardButton("Я преподаватель", callback_data="melector")]]
+    keyboard.extend(
+        [tg.InlineKeyboardButton(group, callback_data=group)]
+        for group in favourites.get(update.effective_user.id, [])
+    )
     usr_id = str(update.effective_user.id)
     if usr_id in the_evil_list:
         await update.effective_user.send_message(the_evil_list[usr_id], reply_markup=tg.ReplyKeyboardRemove())
@@ -211,6 +254,9 @@ async def start(update : tg.Update, context):
 @logUserAction(action="/feedback")
 async def feedback(update : tg.Update, context):
     message = update.message
+    if not admin_id:
+        await message.reply_text("Обратная связь сейчас недоступна.")
+        return
     await message.reply_text("следующее сообщение, которое ты напишешь, будет отправлено моим разработчикам 🛸\n\nпринимаются: предложения (по поводу меня), баги (мои), угрозы (не мне), мемы (смешные)", reply_markup=tg.ReplyKeyboardRemove())
     transition(message.from_user, STATE_FEEDBACK)
 
@@ -258,92 +304,106 @@ async def getlog(update :tg.Update, context):
         await update.message.reply_text(result[start:end])
 
 @adminOnlyAction
-async def makebackups(update : tg.Update, context : ext.ContextTypes.DEFAULT_TYPE):
+async def makebackups(update: tg.Update, context: ext.ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("варим бэкапы...")
-    tokn = "Bearer " + context.args[0]
-    logging.log(NOTIFY, tokn)
-    sgu.set_maxgov(tokn)
-    cnt = make_backups()
-    await update.message.reply_text(f"{cnt} groups done!")
+    try:
+        count = make_backups()
+    except SOURCE_ERRORS:
+        logging.warning("Не удалось загрузить справочники для архива расписания")
+        await update.message.reply_text("Не удалось обновить архив расписания")
+        return
+    await update.message.reply_text(f"Обновлено расписаний: {count}")
 
-_full_timetable_cache : dict[int, (dict, datetime)] = {} # hash -> tuple, first elem is the value, second is the expiration date
-_full_timetable_cache_lt : dict[int, (dict, datetime)] = {} # long term version of cache
-full_timetable_failure_flag : bool = False
-def get_full_timetable(entity : str, from_ : date, to : date, force : bool = False, is_lector : bool = False):
-    global _full_timetable_cache, _full_timetable_cache_lt, full_timetable_failure_flag
-    full_timetable_failure_flag = False
-    if (not force) and (entity in _full_timetable_cache):
-        (value, expiration) = _full_timetable_cache[entity]
-        #print(expiration.isoformat())
-        #print(value)
-        if (expiration > datetime.now(msc)): # not expired
-            if from_.isoformat() in value and to.isoformat() in value: # check only ends, hopefully fe won't explode
-                return value # return short term cache if possible
-    try: # if no st cache, fetch from website
-        result = {}
+
+@dataclass(frozen=True)
+class CachedSchedule:
+    start: date
+    end: date
+    timetable: dict[str, list[sgu.Lesson]]
+    fresh_until: datetime
+    archive_until: datetime
+
+
+_timetable_cache: dict[tuple[bool, str], list[CachedSchedule]] = {}
+
+
+def get_full_timetable(
+    entity: str, from_: date, to: date, force: bool = False, is_lector: bool = False
+) -> tuple[dict[str, list[sgu.Lesson]] | None, bool]:
+    now = datetime.now(msc)
+    key = (is_lector, entity)
+    entries = [entry for entry in _timetable_cache.get(key, []) if entry.archive_until > now]
+    if entries:
+        _timetable_cache[key] = entries
+    else:
+        _timetable_cache.pop(key, None)
+    archive = next((entry for entry in entries if entry.start <= from_ <= to <= entry.end), None)
+    if not force and archive is not None and archive.fresh_until > now:
+        return archive.timetable, False
+
+    try:
         if is_lector:
-            result = sgu.getLectorTimetable(int(entity), from_, to)
-        else:    
-            group_id = get_group_ids()[entity]
-            result = sgu.getTimetable(group_id, from_, to)
-        td = date.today()
-        _full_timetable_cache[entity] = (result, datetime.combine(td+timedelta(days=(7-td.weekday())), time(), msc)) # expire next monday at 00:00
-        _full_timetable_cache_lt[entity] = (result, datetime.combine(td+timedelta(days=(7)), time(), msc)) # expire in 7 days at 00:00
-        return result
-    except Exception as e: # if could not fetch, try long term cache
-        print(e)
-        full_timetable_failure_flag = True
-        if entity in _full_timetable_cache_lt:
-            (value, expiration) = _full_timetable_cache_lt[entity]
-            if (expiration > datetime.now(msc)): # not expired
-                if from_.isoformat() in value and to.isoformat() in value: # check only ends, hopefully fe won't explode
-                    return value
-        return None
+            timetable = sgu.getLectorTimetable(int(entity), from_, to)
+        else:
+            group_id = get_group_ids().get(entity)
+            if group_id is None:
+                return None, False
+            timetable = sgu.getTimetable(group_id, from_, to)
+    except SOURCE_ERRORS as error:
+        logging.warning("Не удалось загрузить расписание (%s)", type(error).__name__)
+        return (archive.timetable if archive is not None else None), True
 
-def verify_group(group : str, do_re = True) -> bool:
-    if do_re:
-        m = re.fullmatch(r"\d{2}\-(?:[а-яА-ЯёЁ\-\d]{1,15})", group)
-        if not m:
-            return False
-    if not (group in get_group_ids()):
+    today = now.date()
+    next_monday = today + timedelta(days=7 - today.weekday())
+    _timetable_cache[key] = [
+        CachedSchedule(
+            from_, to, timetable,
+            datetime.combine(next_monday, time(), msc),
+            datetime.combine(today + timedelta(days=7), time(), msc),
+        ),
+        *(entry for entry in entries if (entry.start, entry.end) != (from_, to)),
+    ]
+    return timetable, False
+
+
+def verify_group(group: str, do_re: bool = True) -> bool:
+    if do_re and not re.fullmatch(r"\d{2}\-(?:[а-яА-ЯёЁ\-\d]{1,15})", group):
         return False
-    return True
+    return group in get_group_ids()
+
 
 def drop_cache():
-    global _full_timetable_cache, _full_timetable_cache_lt, _group_id_cache, _lector_id_cache
-    _full_timetable_cache_lt = {}
-    _full_timetable_cache = {}
-    _group_id_cache = {}
-    _lector_id_cache = {}
+    _timetable_cache.clear()
+    _directory_cache.clear()
+
 
 def make_backups():
-    drop_cache() # !
-    grs = get_group_ids().keys()
-    ls = get_lector_ids().values() # update these guys
-    from_ = date.today()
-    from_ -= timedelta(days=from_.weekday())
-    to = from_ + timedelta(days=14) # two weeks
-    count = len(grs)
-    def backup_entity(e, is_lector = False):
-        try:
-            get_full_timetable(e, from_, to, is_lector=is_lector)
-        except Exception as ex:
-            logging.log(logging.ERROR,  f"{e} failed: {ex}")
-            count -= 1
-        else:
-            logging.log(NOTIFY,  f"{e} done!")
-    for g in grs:
-        backup_entity(g)
-    for l in ls:
-        backup_entity(str(l), True)
+    _directory_cache.clear()
+    groups = get_group_ids()
+    teachers = get_lector_ids()
+    today = datetime.now(msc).date()
+    start = today - timedelta(days=today.weekday())
+    end = start + timedelta(days=13)
+    count = 0
+    for is_lector, entities in ((False, groups), (True, teachers.values())):
+        for entity in entities:
+            timetable, from_archive = get_full_timetable(str(entity), start, end, force=True, is_lector=is_lector)
+            if timetable is not None and not from_archive:
+                count += 1
     return count
+
 
 async def state_group_handler(message : tg.Message):
     text = message.text.upper()
     return await try_group(text, message.from_user)
 
 async def try_group(text : str, usr : tg.User): # specific extraction for '/update' implementation
-    if not verify_group(text):
+    try:
+        group_exists = verify_group(text)
+    except SOURCE_ERRORS:
+        await usr.send_message("Не удалось загрузить список групп. Попробуй позже.")
+        return
+    if not group_exists:
         await usr.send_message("земля пухом лошпед, проблемы со скилом ❌ (неправильный ввод, пиши через дефис, а ещё возможно название твоей группы в максе написано по-другому. например 24-АП стали 24-АП-1)")
         return
     user_groups[usr.id] = text
@@ -354,19 +414,17 @@ async def to_state_lector(user : tg.User):
     transition(user, STATE_LECTOR)
 
 async def state_lector_handler(message : tg.Message):
-    logging.log(NOTIFY, "nerd alert:"+message.text)
-    lt = message.text.lower()
-    ut = message.text.upper()
-    ptrn = ".*"
-    for i in range(len(message.text)):
-        ptrn += f"[{ut[i]}{lt[i]}]"
-    ptrn += ".*"
-    keyboard = []
-    #print(ptrn, "starting search")
-    for name, id in get_lector_ids().items():
-        m = re.match(ptrn, name)
-        if m:
-            keyboard.append([tg.InlineKeyboardButton(name, callback_data=f"lec:{id}")])
+    surname = message.text.strip().casefold()
+    try:
+        teachers = get_lector_ids()
+    except SOURCE_ERRORS:
+        await message.reply_text("Не удалось загрузить список преподавателей. Попробуй позже.")
+        return
+    keyboard = [
+        [tg.InlineKeyboardButton(name, callback_data=f"lec:{teacher_id}")]
+        for name, teacher_id in teachers.items()
+        if surname and surname in name.casefold()
+    ]
     if (keyboard == []):
         return await message.reply_text("таких не знаем", reply_markup=tg.InlineKeyboardMarkup([[tg.InlineKeyboardButton("назад", callback_data="menu")]]))
     await message.reply_text("вот что я нашёл:", reply_markup=tg.InlineKeyboardMarkup(keyboard))
@@ -404,19 +462,11 @@ async def state_time_handler(message : tg.Message):
     else:
         result = get_timetable(user_lector[message.from_user.id], 0, message.text, force=False, is_lector=True)
     user_force[message.from_user.id] = False
-    l =tg.constants.MessageLimit.MAX_TEXT_LENGTH
-    if len(result)>l:
-        try:
-            await message.reply_text(result[:l], parse_mode=tg.constants.ParseMode.HTML)
-            await message.reply_text(result[l:], reply_markup=tg.InlineKeyboardMarkup(reply_keyboard), parse_mode=tg.constants.ParseMode.HTML) # it can't be longer than this, right?
-            return
-        except tg.error.BadRequest:
-            await message.reply_text(result[:l])
-            await message.reply_text(result[l:], reply_markup=tg.InlineKeyboardMarkup(reply_keyboard)) # if the html parser breaks we just don't use it, FIXME: this is absolute dogshit
-            return
+    chunks, parse_mode = split_timetable_message(result)
+    for index, chunk in enumerate(chunks):
+        markup = tg.InlineKeyboardMarkup(reply_keyboard) if index == len(chunks) - 1 else None
+        await message.reply_text(chunk, reply_markup=markup, parse_mode=parse_mode)
 
-    await message.reply_text(result, reply_markup=tg.InlineKeyboardMarkup(reply_keyboard), parse_mode=tg.constants.ParseMode.HTML)
-    #transition(message.from_user, STATE_OTHER)
 
 async def state_feedback_handler(message : tg.Message, context : ext.ContextTypes.DEFAULT_TYPE):
     await context.bot.send_message(admin_id, f"<i>пользователь @{message.from_user.username} ({message.from_user.id}) оставил отзыв:</i>", parse_mode=tg.constants.ParseMode.HTML)
@@ -508,20 +558,20 @@ async def callback_handler(update : tg.Update, context):
         await query.answer("pom pom")
         return await start(update, context)
     elif query.data == "save":
-        id_ = query.from_user.id
-        fv = get_favourites()
-        if not fv:
+        user_id = query.from_user.id
+        group = user_groups.get(user_id)
+        favourites = get_favourites()
+        if group is None or favourites is None:
             await query.answer("что-то пошло не так")
             return
-        if (id_ in fv): # что-то сохраняли
-            if (user_groups[id_] in fv[id_]): # Уже сохранено это
-                await query.answer("Ты уже сохранял эту группу!")
-                return
-            fv[id_].append(user_groups[id_]) # иначе добавляем
-        else: # ниче не сохраняли
-            fv[id_] = [user_groups[id_]] # создаем
-        save_favourites()
-        await query.answer("Группа сохранена!")
+        saved = favourites.get(user_id, [])
+        if group in saved:
+            await query.answer("Ты уже сохранял эту группу!")
+            return
+        if save_favourites({**favourites, user_id: [*saved, group]}):
+            await query.answer("Группа сохранена!")
+        else:
+            await query.answer("Не удалось сохранить группу")
     elif query.data == "melector": # препод
         await query.answer()
         await to_state_lector(query.from_user)
@@ -529,31 +579,55 @@ async def callback_handler(update : tg.Update, context):
         await query.answer()
         user_lector[query.from_user.id] = query.data.removeprefix("lec:")
         await to_state_time(query.from_user)
-    elif verify_group(query.data): # group info
-        user_groups[query.from_user.id] = query.data
-        await query.answer()
-        await to_state_subgroup(query.from_user)
+    else:
+        try:
+            group_exists = verify_group(query.data)
+        except SOURCE_ERRORS:
+            await query.answer("Не удалось загрузить список групп")
+            return
+        if group_exists:
+            user_groups[query.from_user.id] = query.data
+            await query.answer()
+            await to_state_subgroup(query.from_user)
+        else:
+            await query.answer("Группа не найдена")
 
-async def inline_handler(update : tg.Update, context):
-    if not (update.effective_user in user_cache):
-        user_cache.append(update.effective_user)
-    inp = update.inline_query.query.split()
-    group = inp[0].upper()
-    subgroup = 0 # All
-    if len(inp) > 1:
-        subgroup = int(inp[1])
-    if not verify_group(group, do_re=False): # we don't do re, cuz it's already re'ed
-        await update.inline_query.answer([]) # idk if this is neccesasry
+
+async def inline_handler(update: tg.Update, context):
+    query = update.inline_query
+    parts = query.query.split()
+    if not 1 <= len(parts) <= 2:
+        await query.answer([])
         return
-    greet = get_greeting() +'\n'
-    results = list(map(
-        lambda t : tg.InlineQueryResultArticle(id=str(uuid4()), title=t, input_message_content=tg.InputTextMessageContent((greet+get_timetable(group, subgroup, t))[:tg.constants.MessageLimit.MAX_TEXT_LENGTH], parse_mode=tg.constants.ParseMode.HTML))
-        ,time_prompts
-    ))
-    await update.inline_query.answer(results)
+    group = parts[0].upper()
+    try:
+        subgroup = int(parts[1]) if len(parts) == 2 else 0
+        valid = 0 <= subgroup < len(subgroup_prompts) and verify_group(group, do_re=False)
+    except SOURCE_ERRORS:
+        valid = False
+    if not valid:
+        await query.answer([])
+        return
+
+    if update.effective_user not in user_cache:
+        user_cache.append(update.effective_user)
+    greet = get_greeting() + "\n"
+    results = []
+    for period in time_prompts:
+        chunks, parse_mode = split_timetable_message(greet + get_timetable(group, subgroup, period))
+        results.append(tg.InlineQueryResultArticle(
+            id=str(uuid4()),
+            title=period,
+            input_message_content=tg.InputTextMessageContent(chunks[0], parse_mode=parse_mode),
+        ))
+    await query.answer(results)
+
 
 def main():
-    app : ext.Application = ext.ApplicationBuilder().concurrent_updates(True).token(TOKEN).build()
+    missing = [name for name, value in (("TOKEN", TOKEN), ("MAX_TOKEN", max_token)) if not value]
+    if missing:
+        raise SystemExit("Задайте переменные окружения: " + ", ".join(missing))
+    app = ext.ApplicationBuilder().concurrent_updates(True).token(TOKEN).build()
     app.add_handler(ext.CommandHandler("start", start))
     app.add_handler(ext.CommandHandler("help", help))
     app.add_handler(ext.CommandHandler("feedback", feedback))
@@ -562,7 +636,7 @@ def main():
     app.add_handler(ext.CommandHandler("send_personal", send_personal, has_args=1))
     app.add_handler(ext.CommandHandler("send_global", send_global))
     app.add_handler(ext.CommandHandler("getlog", getlog))
-    app.add_handler(ext.CommandHandler("makebackups", makebackups, has_args=1))
+    app.add_handler(ext.CommandHandler("makebackups", makebackups, has_args=0))
     app.add_handler(ext.CommandHandler("update_list", update_list))
     app.add_handler(ext.MessageHandler(ext.filters.TEXT, message_handler))
     app.add_handler(ext.MessageHandler(ext.filters.ALL, nontext_message_handler))
